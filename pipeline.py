@@ -20,53 +20,53 @@ from sklearn.metrics import roc_auc_score
 
 def compute_oscr(unknown_scores, known_scores, known_preds, known_labels):
     """
-    计算 OSCR (Open Set Classification Rate)
-    :param unknown_scores: 未知类样本的置信度 (list/array)
-    :param known_scores: 已知类样本的置信度 (list/array)
-    :param known_preds: 已知类样本的预测类别 (list/array)
-    :param known_labels: 已知类样本的真实类别 (list/array)
+    Compute the area under the open set classification rate (OSCR) curve.
+    :param unknown_scores: Knownness scores for unknown samples (list or array).
+    :param known_scores: Knownness scores for known samples (list or array).
+    :param known_preds: Predicted classes for known samples (list or array).
+    :param known_labels: True classes for known samples (list or array).
     """
     x1 = np.array(unknown_scores) # Unknown
     x2 = np.array(known_scores)   # Known
     pred = np.array(known_preds)
     labels = np.array(known_labels)
 
-    # 标记预测正确的已知样本 (Correct Classification)
+    # Mark correctly classified known samples.
     correct_indices = (pred == labels)
     m_x2 = np.zeros(len(x2))
     m_x2[correct_indices] = 1 
 
-    # 合并 Known 和 Unknown
+    # Combine unknown and known scores.
     y_score = np.concatenate([x1, x2])
     y_true_indicator = np.concatenate([np.zeros(len(x1)), m_x2])
 
-    # 排序
+    # Sort by descending knownness.
     desc_score_indices = np.argsort(y_score, kind="mergesort")[::-1]
     y_score_sorted = y_score[desc_score_indices]
     y_true_sorted = y_true_indicator[desc_score_indices]
     
-    # 区分 Unknown 和 Known
-    # 在排序后的列表中，哪些是原本属于 unknown 的
+    # Track unknown samples in the sorted order.
+    # The first block of the unsorted array contains the unknown samples.
     is_unknown = np.concatenate([np.ones(len(x1)), np.zeros(len(x2))])[desc_score_indices]
     
-    # 计算累积分布
-    # FP: 接受了 Unknown 样本
-    # TP: 接受了 Correct Known 样本
+    # Count accepted samples at each position.
+    # False positives are accepted unknown samples.
+    # True positives are correctly classified known samples that were accepted.
     cum_fp = np.cumsum(is_unknown)
     cum_tp = np.cumsum(y_true_sorted)
 
     total_unknown = len(x1)
-    total_known = len(x2) # OSCR 的分母通常是所有已知样本，不仅仅是正确的
+    total_known = len(x2) # Normalize by all known samples, including misclassified ones.
 
     if total_unknown == 0 or total_known == 0:
         return 0.0
 
-    # 同一阈值的样本一起计入，并从尚未接受任何样本的原点开始积分
+    # Group tied scores at each threshold and start the curve at the origin.
     threshold_ends = np.r_[y_score_sorted[:-1] != y_score_sorted[1:], True]
     fpr = np.r_[0.0, cum_fp[threshold_ends] / total_unknown]
     ccr = np.r_[0.0, cum_tp[threshold_ends] / total_known]
 
-    # 计算曲线下面积
+    # Integrate the correct classification rate over the false positive rate.
     m_oscr = np.trapz(ccr, fpr)
     return m_oscr
 
@@ -148,31 +148,31 @@ def pipeline_class_IL_no_inter_edge(args, valid=False):
         task_manager.add_task(task, n_cls_so_far)
         label_offset1 = task_manager.get_label_offset(task - 1)[1]
 
-        # ---------------- 训练阶段 ----------------
+        # ---------------- Training ----------------
         if task == 0 and valid and args.method in ['safer']:
             life_model_ins.pretrain(args, subgraph, features)
 
         for epoch in range(epochs):
             life_model_ins.observe_il(subgraph, features, labels, task, train_ids, ids_per_cls, label_offset1, dataset)
 
-        # 任务结束，更新子空间/指纹
+        # Update the task fingerprint after training.
         if valid and args.method in ['safer']:
             life_model_ins.update_subspace_for_task(task, subgraph, features, train_ids)
 
-        # ---------------- 测试阶段 ----------------
+        # ---------------- Evaluation ----------------
         acc_mean = []
         
-        epoch_known_scores = []   # 已知类样本置信度
-        epoch_unknown_scores = [] # 未知类样本置信度
-        epoch_known_preds = []    # 已知类样本预测结果
-        epoch_known_labels = []   # 已知类样本真实标签
+        epoch_known_scores = []   # Knownness scores for known samples
+        epoch_unknown_scores = [] # Knownness scores for unknown samples
+        epoch_known_preds = []    # Predictions for known samples
+        epoch_known_labels = []   # Ground-truth labels for known samples
 
-        # 确定测试范围：如果是最后一个任务，只测到 task；否则测到 task + 1 (包含一个未来任务作为 Unknown)
+        # Include the next task as unknown unless this is the final task.
         eval_range_end = task + 2 if task < args.n_tasks - 1 else task + 1
         
 
         for t in range(eval_range_end):
-            # 标记：当前测试集 t 是否属于未来任务（未知类）
+            # Only the next task contains unknown classes.
             is_unknown_task = (t > task)
 
             subgraph, ids_per_cls, [train_ids, valid_ids_, test_ids_] = pickle.load(
@@ -183,7 +183,7 @@ def pipeline_class_IL_no_inter_edge(args, valid=False):
             ids_per_cls_test = [list(set(ids).intersection(set(test_ids))) for ids in ids_per_cls]
 
             taskid = 0
-            current_scores = None # 用于存储当前 batch 每个节点的 score
+            current_scores = None # One score per evaluation node, shared across the task group for SAFER.
 
             if args.method in ['safer']:
                 pred_task, structure_score = life_model_ins.predict_task_id(subgraph, features, test_ids, 
@@ -194,7 +194,7 @@ def pipeline_class_IL_no_inter_edge(args, valid=False):
                 
                 current_scores = np.full(len(test_ids), structure_score)
 
-            # --- 获取模型分类输出 ---
+            # Compute the classification logits.
             output = life_model_ins.getpred(subgraph, features, taskid)
             
             if current_scores is None:
@@ -216,11 +216,11 @@ def pipeline_class_IL_no_inter_edge(args, valid=False):
                 labels_for_acc = labels - label_offset1
             
             if is_unknown_task:
-                # [Unknown 样本]
+                # Unknown samples
                 epoch_unknown_scores.extend(current_scores)
                 print(f"T{t:02d} (Unk)|", end="") 
             else:
-                # [Known 样本]
+                # Known samples
                 acc = evaluatewp(output, labels_for_acc, test_ids, cls_balance=args.cls_balance,
                                  ids_per_cls=ids_per_cls_test)
                 acc_matrix[task][t] = round(acc * 100, 2)
@@ -230,7 +230,7 @@ def pipeline_class_IL_no_inter_edge(args, valid=False):
                
                 epoch_known_scores.extend(current_scores)
                 
-                #收集 OSCR 需要的预测和标签
+                # Collect predictions and labels for OSCR.
                 epoch_known_preds.extend(preds_np[mask])
                 if isinstance(labels_for_acc, torch.Tensor):
                     local_labels = labels_for_acc.cpu().detach().numpy()
@@ -320,7 +320,7 @@ def pipeline_class_IL_no_inter_edge_minibatch(args, valid=False):
         task_manager.add_task(task, n_cls_so_far)
         label_offset1 = task_manager.get_label_offset(task - 1)[1]
 
-        # ---------------- 训练阶段 ----------------
+        # ---------------- Training ----------------
         if task == 0 and valid and args.method in ['safer']:
             life_model_ins.pretrain(args, subgraph, features, batch_size=args.batch_size)
 

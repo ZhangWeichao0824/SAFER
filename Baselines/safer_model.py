@@ -15,7 +15,7 @@ from Baselines.grace import ModelGrace, traingrace, LogReg
 class SimplePrompt(nn.Module):
     def __init__(self, in_channels: int):
         super(SimplePrompt, self).__init__()
-        self.global_emb = nn.Parameter(torch.Tensor(1, in_channels)) # 该向量全局共享
+        self.global_emb = nn.Parameter(torch.Tensor(1, in_channels)) # Share one prompt across all nodes.
         self.reset_parameters()
 
     def reset_parameters(self):
@@ -25,12 +25,12 @@ class SimplePrompt(nn.Module):
         return x + self.global_emb
 
 class GPFplusAtt(nn.Module):
-    """ 解决单一 prompt 表达能力有限，不同节点对 prompt 的需求不同的问题 """
+    """Learn a node-specific mixture of prompts."""
     def __init__(self, in_channels: int, p_num: int):
         super(GPFplusAtt, self).__init__()
-        # prompt 库：包含 p_num 个长度为 in_channels 的向量
+        # Store p_num prompt vectors of length in_channels.
         self.p_list = nn.Parameter(torch.Tensor(p_num, in_channels)) 
-        # 注意力层：根据节点特征 x 计算对每个 prompt 的注意力权重
+        # Map node features to attention scores over the prompt pool.
         self.a = nn.Linear(in_channels, p_num) 
         self.reset_parameters()
 
@@ -39,18 +39,18 @@ class GPFplusAtt(nn.Module):
         self.a.reset_parameters()
 
     def add(self, x: Tensor):
-        # 1. 生成注意力分数 [Batch, p_num]
+        # Compute attention scores of shape [batch_size, p_num].
         score = self.a(x)
-        # 2. 归一化权重
+        # Normalize the weights over prompts.
         weight = F.softmax(score, dim=1)
-        # 3. 加权加总 prompt 库中的向量 [Batch, in_channels]
+        # Combine prompts into a tensor of shape [batch_size, in_channels].
         p = weight.mm(self.p_list)
-        # 4. 将生成的 adaptive prompt 加回到原始特征中
+        # Add each adaptive prompt to the original node features.
         return x + p
 
 class LocalContrastiveAdapter(nn.Module):
     """
-    对 backbone 输出加一个轻量投影头，只在训练中使用，为supervised_contrastive_loss服务
+    Project backbone features for the supervised contrastive loss during training only.
     """
     def __init__(self, in_dim: int, proj_dim: int = 128):
         super().__init__()
@@ -62,25 +62,25 @@ class LocalContrastiveAdapter(nn.Module):
 
     def forward(self, h: Tensor) -> Tensor:
         z = self.proj(h)
-        z = F.normalize(z, p=2, dim=-1) # 映射到单位球面，便于 cosine similarity
+        z = F.normalize(z, p=2, dim=-1) # Normalize to unit length for cosine similarity.
         return z
 
 def supervised_contrastive_loss(z: Tensor, y: Tensor, tau: float = 0.2) -> Tensor:
-    """ 为了增强类内聚集，拉开类间距离"""
+    """Pull same-class samples together and separate samples from different classes."""
     device = z.device
     B = z.size(0)
     if B <= 1:
         return torch.tensor(0.0, device=device)
 
    
-    sim = torch.matmul(z, z.t()) / tau  # cosine similarity + 温度缩放，size:[B, B]
+    sim = torch.matmul(z, z.t()) / tau  # Temperature-scaled cosine similarities, shape [B, B]
     
     logits_mask = torch.ones((B, B), device=device) - torch.eye(B, device=device)
     sim = sim * logits_mask
 
     
     y = y.view(-1, 1)
-    pos_mask = (y == y.t()).float() * logits_mask  # 正样本掩码，size:[B, B]
+    pos_mask = (y == y.t()).float() * logits_mask  # Mask same-class pairs, excluding self-pairs, shape [B, B]
 
     # stabilize
     sim = sim - sim.max(dim=1, keepdim=True).values

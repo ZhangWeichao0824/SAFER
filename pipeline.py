@@ -61,8 +61,10 @@ def compute_oscr(unknown_scores, known_scores, known_preds, known_labels):
     if total_unknown == 0 or total_known == 0:
         return 0.0
 
-    fpr = cum_fp / total_unknown
-    ccr = cum_tp / total_known 
+    # 同一阈值的样本一起计入，并从尚未接受任何样本的原点开始积分
+    threshold_ends = np.r_[y_score_sorted[:-1] != y_score_sorted[1:], True]
+    fpr = np.r_[0.0, cum_fp[threshold_ends] / total_unknown]
+    ccr = np.r_[0.0, cum_tp[threshold_ends] / total_known]
 
     # 计算曲线下面积
     m_oscr = np.trapz(ccr, fpr)
